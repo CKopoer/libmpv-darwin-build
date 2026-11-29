@@ -1,0 +1,333 @@
+macOS CoreAudio channel-map negotiation and route lifetime (LGPL-2.1-or-later).
+Backport mpv-player/mpv 3dae21b1ed47 (channel map), af067b5ea8e5 and
+c5d391adba7b (init failure), 76f198a9d28a (device reload), bb4823e5f0eb
+(latency concurrency) to 41f6a6450. Additionally detach queued listeners
+before tearing down the AudioUnit and roll back partial listener registration.
+
+--- a/audio/out/ao_coreaudio.c
++++ b/audio/out/ao_coreaudio.c
+@@ -15,6 +15,7 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <stdatomic.h>
+ #include <CoreAudio/HostTime.h>
+ #include <libavutil/mathematics.h>
+ 
+@@ -41,7 +42,7 @@
+     AudioDeviceID device;
+     AudioUnit audio_unit;
+ 
+-    uint64_t hw_latency_ns;
++    atomic_uint_fast64_t hw_latency_ns;
+ 
+     AudioStreamBasicDescription original_asbd;
+     AudioStreamID original_asbd_stream;
+@@ -52,7 +53,9 @@
+     dispatch_block_t idle_work;
+     dispatch_queue_t queue;
+ 
+-    int hotplug_cb_registration_times;
++    AudioObjectPropertyListenerBlock listener;
++    dispatch_block_t detach_listener;
++    size_t registered_properties;
+ };
+ 
+ static int64_t ca_get_hardware_latency(struct ao *ao) {
+@@ -136,11 +139,12 @@
+     return CONTROL_UNKNOWN;
+ }
+ 
+-static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd, AudioChannelLayout *layout, size_t layout_size);
++static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd);
+ static void init_physical_format(struct ao *ao);
+ static void reinit_latency(struct ao *ao);
+ static bool register_hotplug_cb(struct ao *ao);
+ static void unregister_hotplug_cb(struct ao *ao);
++static void uninit(struct ao *ao);
+ 
+ static bool reinit_device(struct ao *ao) {
+     struct priv *p = ao->priv;
+@@ -167,35 +171,28 @@
+     if (!reinit_device(ao))
+         goto coreaudio_error;
+ 
++    if (p->change_physical_format)
++        init_physical_format(ao);
++
++    if (!ca_init_chmap(ao, p->device))
++        goto coreaudio_error;
++
++    AudioStreamBasicDescription asbd;
++    ca_fill_asbd(ao, &asbd);
++
++    if (!init_audiounit(ao, asbd))
++        goto coreaudio_error;
++
++    reinit_latency(ao);
++    ao->device_buffer = av_rescale(p->hw_latency_ns, ao->samplerate, 1000000000) * 2;
++
+     if (!register_hotplug_cb(ao))
+         goto coreaudio_error;
+ 
+-    if (p->change_physical_format)
+-        init_physical_format(ao);
+-
+-    if (!ca_init_chmap(ao, p->device))
+-        goto coreaudio_error;
+-
+-    AudioStreamBasicDescription asbd;
+-    ca_fill_asbd(ao, &asbd);
+-    size_t layout_size;
+-    AudioChannelLayout *layout = ca_get_acl(ao, &layout_size);
+-
+-    bool r = init_audiounit(ao, asbd, layout, layout_size);
+-    talloc_free(layout);
+-
+-    if (!r)
+-        goto coreaudio_error;
+-
+-    reinit_latency(ao);
+-    ao->device_buffer = av_rescale(p->hw_latency_ns, ao->samplerate, 1000000000) * 2;
+-
+-    p->queue = dispatch_queue_create("io.mpv.coreaudio_stop_during_idle",
+-                                     DISPATCH_QUEUE_SERIAL);
+-
+     return CONTROL_OK;
+ 
+ coreaudio_error:
++    uninit(ao);
+     return CONTROL_ERROR;
+ }
+ 
+@@ -277,7 +274,7 @@
+     talloc_free(tmp);
+ }
+ 
+-static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd, AudioChannelLayout *layout, size_t layout_size)
++static bool init_audiounit(struct ao *ao, AudioStreamBasicDescription asbd)
+ {
+     OSStatus err;
+     uint32_t size;
+@@ -321,13 +318,6 @@
+     CHECK_CA_ERROR_L(coreaudio_error_audiounit,
+                      "can't link audio unit to selected device");
+ 
+-    err = AudioUnitSetProperty(p->audio_unit,
+-                               kAudioOutputUnitProperty_ChannelMap,
+-                               kAudioUnitScope_Global, 0, layout, layout_size);
+-
+-    CHECK_CA_ERROR_L(coreaudio_error_audiounit,
+-                     "unable to set the input channel layout on the audio unit");
+-
+     AURenderCallbackStruct render_cb = (AURenderCallbackStruct) {
+         .inputProc       = render_cb_lpcm,
+         .inputProcRefCon = ao,
+@@ -347,6 +337,7 @@
+     AudioUnitUninitialize(p->audio_unit);
+ coreaudio_error_component:
+     AudioComponentInstanceDispose(p->audio_unit);
++    p->audio_unit = NULL;
+ coreaudio_error:
+     return false;
+ }
+@@ -436,14 +427,12 @@
+ {
+     struct priv *p = ao->priv;
+ 
+-    dispatch_sync(p->queue, ^{
+-        cancel_and_release_idle_work(p);
+-    });
+-    dispatch_release(p->queue);
+-
+-    AudioOutputUnitStop(p->audio_unit);
+-    AudioUnitUninitialize(p->audio_unit);
+-    AudioComponentInstanceDispose(p->audio_unit);
++    unregister_hotplug_cb(ao);
++    if (p->audio_unit) {
++        AudioOutputUnitStop(p->audio_unit);
++        AudioUnitUninitialize(p->audio_unit);
++        AudioComponentInstanceDispose(p->audio_unit);
++    }
+ 
+     if (p->original_asbd.mFormatID) {
+         OSStatus err = CA_SET(p->original_asbd_stream,
+@@ -451,97 +440,82 @@
+                               &p->original_asbd);
+         CHECK_CA_WARN("could not restore physical stream format");
+     }
+-
+-    unregister_hotplug_cb(ao);
+-}
+-
+-static OSStatus hotplug_cb(AudioObjectID id, UInt32 naddr,
+-                           const AudioObjectPropertyAddress addr[],
+-                           void *ctx)
+-{
+-    struct ao *ao = ctx;
+-    struct priv *p = ao->priv;
+-    MP_VERBOSE(ao, "Handling potential hotplug event...\n");
+-    reinit_device(ao);
++}
++
++static const AudioObjectPropertyAddress hotplug_properties[] = {
++    {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
++    {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
++};
++
++static void update_device(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    AudioDeviceID device;
++    if (p->audio_unit && ca_select_device(ao, ao->device, &device) == noErr) {
++        if (device != p->device)
++            ao_request_reload(ao);
++        else
++            reinit_latency(ao);
++    }
++    ao_hotplug_event(ao);
++}
++
++static void unregister_hotplug_cb(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    if (!p->queue)
++        return;
++
++    // Stop any queued delivery from touching the AO, even if HAL has already
++    // copied the listener block for delivery or fails to remove a listener.
++    dispatch_sync(p->queue, ^{
++        p->detach_listener();
++        cancel_and_release_idle_work(p);
++    });
++    while (p->registered_properties) {
++        const AudioObjectPropertyAddress *addr =
++            &hotplug_properties[--p->registered_properties];
++        OSStatus err = AudioObjectRemovePropertyListenerBlock(
++            kAudioObjectSystemObject, addr, p->queue, p->listener);
++        CHECK_CA_WARN("could not remove device listener");
++    }
++    Block_release(p->listener);
++    Block_release(p->detach_listener);
++    dispatch_release(p->queue);
++    p->queue = NULL;
++}
++
++static bool register_hotplug_cb(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    p->queue = dispatch_queue_create("io.mpv.coreaudio", DISPATCH_QUEUE_SERIAL);
++    if (!p->queue)
++        return false;
++
++    __block struct ao *target = ao;
++    p->detach_listener = Block_copy(^{ target = NULL; });
++    p->listener = Block_copy(^(UInt32 count, const AudioObjectPropertyAddress *addresses) {
++        if (target)
++            update_device(target);
++    });
++    for (size_t i = 0; i < MP_ARRAY_SIZE(hotplug_properties); i++) {
++        OSStatus err = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject,
++            &hotplug_properties[i], p->queue, p->listener);
++        if (!CHECK_CA_WARN("could not install device listener")) {
++            unregister_hotplug_cb(ao);
++            return false;
++        }
++        p->registered_properties++;
++    }
++    // The default output can change between opening the unit and subscribing.
+     if (p->audio_unit)
+-        reinit_latency(ao);
+-    ao_hotplug_event(ao);
+-    return noErr;
+-}
+-
+-static uint32_t hotplug_properties[] = {
+-    kAudioHardwarePropertyDevices,
+-    kAudioHardwarePropertyDefaultOutputDevice
+-};
++        dispatch_sync(p->queue, ^{ update_device(ao); });
++    return true;
++}
+ 
+ static int hotplug_init(struct ao *ao)
+ {
+-    if (!reinit_device(ao))
+-        return -1;
+-
+-    if (!register_hotplug_cb(ao))
+-        return -1;
+-
+-    return 0;
+-}
+-
+-static void hotplug_uninit(struct ao *ao)
+-{
+-    unregister_hotplug_cb(ao);
+-}
+-
+-static bool register_hotplug_cb(struct ao *ao)
+-{
+-    struct priv *p = ao->priv;
+-
+-    if (p->hotplug_cb_registration_times++)
+-        return true;
+-
+-    OSStatus err = noErr;
+-    for (int i = 0; i < MP_ARRAY_SIZE(hotplug_properties); i++) {
+-        AudioObjectPropertyAddress addr = {
+-            hotplug_properties[i],
+-            kAudioObjectPropertyScopeGlobal,
+-            kAudioObjectPropertyElementMain
+-        };
+-        err = AudioObjectAddPropertyListener(
+-            kAudioObjectSystemObject, &addr, hotplug_cb, (void *)ao);
+-        if (err != noErr) {
+-            char *c1 = mp_tag_str(hotplug_properties[i]);
+-            char *c2 = mp_tag_str(err);
+-            MP_ERR(ao, "failed to set device listener %s (%s)", c1, c2);
+-            goto coreaudio_error;
+-        }
+-    }
+-
+-    return true;
+-
+-coreaudio_error:
+-    return false;
+-}
+-
+-static void unregister_hotplug_cb(struct ao *ao)
+-{
+-    struct priv *p = ao->priv;
+-
+-    if (--p->hotplug_cb_registration_times)
+-        return;
+-
+-    OSStatus err = noErr;
+-    for (int i = 0; i < MP_ARRAY_SIZE(hotplug_properties); i++) {
+-        AudioObjectPropertyAddress addr = {
+-            hotplug_properties[i],
+-            kAudioObjectPropertyScopeGlobal,
+-            kAudioObjectPropertyElementMain
+-        };
+-        err = AudioObjectRemovePropertyListener(
+-            kAudioObjectSystemObject, &addr, hotplug_cb, (void *)ao);
+-        if (err != noErr) {
+-            char *c1 = mp_tag_str(hotplug_properties[i]);
+-            char *c2 = mp_tag_str(err);
+-            MP_ERR(ao, "failed to set device listener %s (%s)", c1, c2);
+-        }
+-    }
++    return reinit_device(ao) && register_hotplug_cb(ao) ? 0 : -1;
+ }
+ 
+ #define OPT_BASE_STRUCT struct priv
+@@ -555,7 +529,7 @@
+     .reset          = reset,
+     .start          = start,
+     .hotplug_init   = hotplug_init,
+-    .hotplug_uninit = hotplug_uninit,
++    .hotplug_uninit = unregister_hotplug_cb,
+     .list_devs      = ca_get_device_list,
+     .priv_size      = sizeof(struct priv),
+     .priv_defaults  = &(const struct priv){
