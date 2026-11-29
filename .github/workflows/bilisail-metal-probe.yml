@@ -1,7 +1,7 @@
 name: BiliSail Darwin EDR
 on:
   push:
-    branches: [codex/macos-coreaudio-route]
+    branches: [codex/ios-audiounit-route]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [mac-arm, mac-intel]
+        target: [iphone, sim-arm, sim-intel]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -39,22 +39,9 @@ jobs:
           git -C mpv apply ../kit/Sources/BuildScripts/patch/libmpv/0001-player-add-moltenvk-context.patch
           git -C mpv apply ../bilisail/joc-packet-probe.patch ../bilisail/embedded-cocoa.patch
           git -C mpv apply ../bilisail/apple-joc-output.patch
-          git -C mpv apply ../bilisail/macos-coreaudio.patch
+          git -C mpv apply ../bilisail/macos-coreaudio.patch ../bilisail/ios-audiounit.patch
           cp bilisail/ao_apple_joc.m bilisail/joc_dependent.h mpv/audio/out/
           python3 bilisail/build.py build ${{ matrix.target }}
-      - name: Exercise compressed JOC renderer
-        if: matrix.target == 'mac-arm'
-        run: |
-          curl --fail --silent --show-error -L --range 0-33554431 --max-time 180 'https://media.developer.dolby.com/DolbyVision_Atmos/mp4/iOS_P5_GlassBlowing2_1920x1080%4059.94fps_15200kbps.mp4' -o sample-prefix.mp4
-          echo '2e1a62c39519ccef267353672aff6c2985b7ef145739fb60b56029fa91ec6fac  sample-prefix.mp4' | shasum -a 256 -c -
-          clang -std=c11 -Wall -Werror bilisail/joc_dependent_test.c -o joc-dependent-test
-          ./joc-dependent-test
-          ./joc-probe sample-prefix.mp4
-          clang -fobjc-arc -I mpv/include bilisail/joc_route_probe.m slices/mac-arm/Mpv \
-            -framework AVFoundation -framework Foundation -framework CoreMedia -o joc-route-probe
-          install_name_tool -change @rpath/Mpv.framework/Mpv "$PWD/slices/mac-arm/Mpv" joc-route-probe
-          codesign --force --sign - joc-route-probe
-          ./joc-route-probe sample-prefix.mp4
       - uses: actions/upload-artifact@v4
         with:
           name: slice-${{ matrix.target }}
@@ -83,7 +70,7 @@ jobs:
         run: |
           mkdir slices
           for f in downloads/slice-*; do mv "$f" "slices/${f#downloads/slice-}"; done
-          python3 bilisail/build.py package macos
+          python3 bilisail/build.py package ios
           shasum -a 256 bilisail-edr-*.tar.gz
       - uses: actions/upload-artifact@v4
         with:

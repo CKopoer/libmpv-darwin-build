@@ -1,0 +1,171 @@
+--- a/audio/out/ao_audiounit.m
++++ b/audio/out/ao_audiounit.m
+@@ -35,53 +35,57 @@
+     double device_latency;
+ };
+ 
+-static OSStatus au_get_ary(AudioUnit unit, AudioUnitPropertyID inID, AudioUnitScope inScope, AudioUnitElement inElement, void **data, UInt32 *outDataSize)
+-{
+-    OSStatus err;
+-
+-    err = AudioUnitGetPropertyInfo(unit, inID, inScope, inElement, outDataSize, NULL);
+-    CHECK_CA_ERROR_SILENT_L(coreaudio_error);
+-
+-    *data = talloc_zero_size(NULL, *outDataSize);
+-
+-    err = AudioUnitGetProperty(unit, inID, inScope, inElement, *data, outDataSize);
+-    CHECK_CA_ERROR_SILENT_L(coreaudio_error_free);
+-
+-    return err;
+-coreaudio_error_free:
+-    talloc_free(*data);
+-coreaudio_error:
+-    return err;
+-}
+-
+-static AudioChannelLayout *convert_layout(AudioChannelLayout *layout, UInt32* size)
+-{
+-    AudioChannelLayoutTag tag = layout->mChannelLayoutTag;
+-    AudioChannelLayout *new_layout;
+-    if (tag == kAudioChannelLayoutTag_UseChannelDescriptions)
+-        return layout;
+-    else if (tag == kAudioChannelLayoutTag_UseChannelBitmap)
+-        AudioFormatGetPropertyInfo(kAudioFormatProperty_ChannelLayoutForBitmap,
+-                                   sizeof(UInt32), &layout->mChannelBitmap, size);
+-    else
+-        AudioFormatGetPropertyInfo(kAudioFormatProperty_ChannelLayoutForTag,
+-                                   sizeof(AudioChannelLayoutTag), &tag, size);
+-    new_layout = talloc_zero_size(NULL, *size);
+-    if (!new_layout) {
+-        talloc_free(layout);
+-        return NULL;
+-    }
+-    if (tag == kAudioChannelLayoutTag_UseChannelBitmap)
+-        AudioFormatGetProperty(kAudioFormatProperty_ChannelLayoutForBitmap,
+-                               sizeof(UInt32), &layout->mChannelBitmap, size, new_layout);
+-    else
+-        AudioFormatGetProperty(kAudioFormatProperty_ChannelLayoutForTag,
+-                               sizeof(AudioChannelLayoutTag), &tag, size, new_layout);
+-    new_layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
++// RemoteIO does not expose a channel layout on every route. Only publish a
++// map after reading and validating the complete list of channel descriptions.
++static bool read_output_channels(AudioUnit unit, struct mp_chmap *channels)
++{
++    const size_t header = offsetof(AudioChannelLayout, mChannelDescriptions);
++    const UInt32 capacity = header + MP_NUM_CHANNELS * sizeof(AudioChannelDescription);
++    AudioChannelLayout *layout = talloc_size(NULL, capacity);
++    if (!layout)
++        return false;
++
++    bool valid = false;
++    struct mp_chmap map = {0};
++    UInt32 size = capacity;
++    OSStatus err = AudioUnitGetProperty(unit, kAudioUnitProperty_AudioChannelLayout,
++                                        kAudioUnitScope_Output, 0, layout, &size);
++    if (err || size < header || size > capacity)
++        goto done;
++
++    if (layout->mChannelLayoutTag != kAudioChannelLayoutTag_UseChannelDescriptions) {
++        bool bitmap = layout->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelBitmap;
++        AudioFormatPropertyID property = bitmap ? kAudioFormatProperty_ChannelLayoutForBitmap
++                                                : kAudioFormatProperty_ChannelLayoutForTag;
++        UInt32 specifier = bitmap ? layout->mChannelBitmap : layout->mChannelLayoutTag;
++        size = capacity;
++        err = AudioFormatGetProperty(property, sizeof(specifier), &specifier, &size, layout);
++        if (err || size < header || size > capacity)
++            goto done;
++    }
++
++    UInt32 count = layout->mNumberChannelDescriptions;
++    if (layout->mChannelLayoutTag != kAudioChannelLayoutTag_UseChannelDescriptions ||
++        count > (size - header) / sizeof(AudioChannelDescription))
++        goto done;
++
++    bool known = false;
++    for (UInt32 i = 0; i < count; i++) {
++        int id = ca_label_to_mp_speaker_id(layout->mChannelDescriptions[i].mChannelLabel);
++        map.speaker[i] = id < 0 ? MP_SPEAKER_ID_NA : id;
++        known |= map.speaker[i] != MP_SPEAKER_ID_NA;
++    }
++    if (known) {
++        map.num = count;
++        valid = mp_chmap_is_valid(&map);
++        if (valid)
++            *channels = map;
++    }
++
++done:
+     talloc_free(layout);
+-    return new_layout;
+-}
+-
++    return valid;
++}
+ 
+ static OSStatus render_cb_lpcm(void *ctx, AudioUnitRenderActionFlags *aflags,
+                               const AudioTimeStamp *ts, UInt32 bus,
+@@ -106,10 +110,8 @@
+     AudioStreamBasicDescription asbd;
+     OSStatus err;
+     uint32_t size;
+-    AudioChannelLayout *layout = NULL;
+     struct priv *p = ao->priv;
+     AVAudioSession *instance = AVAudioSession.sharedInstance;
+-    AVAudioSessionPortDescription *port = nil;
+     NSInteger maxChannels = instance.maximumOutputNumberOfChannels;
+     NSInteger prefChannels = MIN(maxChannels, ao->channels.num);
+ 
+@@ -146,33 +148,11 @@
+     CHECK_CA_ERROR_L(coreaudio_error_component,
+                      "unable to initialize audio unit");
+ 
+-    err = au_get_ary(p->audio_unit, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Output,
+-                     0, (void**)&layout, &size);
+-    CHECK_CA_ERROR_L(coreaudio_error_audiounit,
+-                     "unable to retrieve audio unit channel layout");
+-
+-    MP_VERBOSE(ao, "AU channel layout tag: %x (%x)\n", layout->mChannelLayoutTag, layout->mChannelBitmap);
+-
+-    layout = convert_layout(layout, &size);
+-    if (!layout) {
+-        MP_ERR(ao, "unable to convert channel layout to list format\n");
+-        goto coreaudio_error_audiounit;
+-    }
+-
+-    for (UInt32 i = 0; i < layout->mNumberChannelDescriptions; i++) {
+-        MP_VERBOSE(ao, "channel map: %i: %u\n", i, layout->mChannelDescriptions[i].mChannelLabel);
+-    }
+-
+-    if (af_fmt_is_spdif(ao->format) || instance.outputNumberOfChannels <= 2) {
++    if (af_fmt_is_spdif(ao->format) || instance.outputNumberOfChannels <= 2 ||
++        !read_output_channels(p->audio_unit, &ao->channels))
++    {
+         ao->channels = (struct mp_chmap)MP_CHMAP_INIT_STEREO;
+         MP_VERBOSE(ao, "using stereo output\n");
+-    } else {
+-        ao->channels.num = (uint8_t)layout->mNumberChannelDescriptions;
+-        for (UInt32 i = 0; i < layout->mNumberChannelDescriptions; i++) {
+-          ao->channels.speaker[i] =
+-              ca_label_to_mp_speaker_id(layout->mChannelDescriptions[i].mChannelLabel);
+-        }
+-        MP_VERBOSE(ao, "using standard channel mapping\n");
+     }
+ 
+     ca_fill_asbd(ao, &asbd);
+@@ -197,8 +177,6 @@
+     CHECK_CA_ERROR_L(coreaudio_error_audiounit,
+                      "unable to set render callback on audio unit");
+ 
+-    talloc_free(layout);
+-
+     return true;
+ 
+ coreaudio_error_audiounit:
+@@ -206,7 +184,6 @@
+ coreaudio_error_component:
+     AudioComponentInstanceDispose(p->audio_unit);
+ coreaudio_error:
+-    talloc_free(layout);
+     return false;
+ }
+ 
