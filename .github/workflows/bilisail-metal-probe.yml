@@ -1,7 +1,7 @@
 name: BiliSail Darwin EDR
 on:
   push:
-    branches: [codex/ios-audiounit-route]
+    branches: [codex/apple-dovi-videotoolbox]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,20 +15,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [iphone, sim-arm, sim-intel]
+        target: [mac-arm, mac-intel, iphone, sim-arm, sim-intel]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: mpv-player/mpv
           ref: 41f6a645068483470267271e1d09966ca3b9f413
           path: mpv
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: mpvkit/MPVKit
           ref: d9194243bdc68b87d8989376ab52aee7da6c8e0b
           path: kit
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: archives
           key: darwin-edr-inputs-${{ hashFiles('bilisail/dependencies.json') }}
@@ -40,13 +40,27 @@ jobs:
           git -C mpv apply ../bilisail/joc-packet-probe.patch ../bilisail/embedded-cocoa.patch
           git -C mpv apply ../bilisail/apple-joc-output.patch
           git -C mpv apply ../bilisail/macos-coreaudio.patch ../bilisail/ios-audiounit.patch
+          git -C mpv apply ../bilisail/videotoolbox-dovi.patch
           cp bilisail/ao_apple_joc.m bilisail/joc_dependent.h mpv/audio/out/
           python3 bilisail/build.py build ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - name: Exercise compressed JOC renderer
+        if: matrix.target == 'mac-arm'
+        run: |
+          curl --fail --silent --show-error -L --range 0-33554431 --max-time 180 'https://media.developer.dolby.com/DolbyVision_Atmos/mp4/iOS_P5_GlassBlowing2_1920x1080%4059.94fps_15200kbps.mp4' -o sample-prefix.mp4
+          echo '2e1a62c39519ccef267353672aff6c2985b7ef145739fb60b56029fa91ec6fac  sample-prefix.mp4' | shasum -a 256 -c -
+          clang -std=c11 -Wall -Werror bilisail/joc_dependent_test.c -o joc-dependent-test
+          ./joc-dependent-test
+          ./joc-probe sample-prefix.mp4
+          clang -fobjc-arc -I mpv/include bilisail/joc_route_probe.m slices/mac-arm/Mpv \
+            -framework AVFoundation -framework Foundation -framework CoreMedia -o joc-route-probe
+          install_name_tool -change @rpath/Mpv.framework/Mpv "$PWD/slices/mac-arm/Mpv" joc-route-probe
+          codesign --force --sign - joc-route-probe
+          ./joc-route-probe sample-prefix.mp4
+      - uses: actions/upload-artifact@v7
         with:
           name: slice-${{ matrix.target }}
           path: slices/${{ matrix.target }}/Mpv
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: configure-${{ matrix.target }}
@@ -56,8 +70,8 @@ jobs:
     needs: slice
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: mpv-player/mpv
           ref: 41f6a645068483470267271e1d09966ca3b9f413
@@ -70,9 +84,10 @@ jobs:
         run: |
           mkdir slices
           for f in downloads/slice-*; do mv "$f" "slices/${f#downloads/slice-}"; done
+          python3 bilisail/build.py package macos
           python3 bilisail/build.py package ios
           shasum -a 256 bilisail-edr-*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: darwin-edr
           path: bilisail-edr-*.tar.gz
